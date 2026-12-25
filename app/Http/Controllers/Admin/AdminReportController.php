@@ -64,17 +64,13 @@ class AdminReportController extends Controller
 
         $this->applyAccountFilters($query, $request);
 
-        $toRow = function ($provider) use ($type, $from, $to) {
-            $stats = match ($type) {
-                'doctor'   => $this->stats->doctor($provider, $from, $to),
-                'nurse'    => $this->stats->nurse($provider, $from, $to),
-                'hospital' => $this->stats->hospital($provider, $from, $to),
-            };
-
-            $data = $stats['data'];
+        $makeRow = function ($provider, array $data) use ($type) {
+            $completed = (int) ($data['completed_count'] ?? ($data['finished_count'] ?? 0));
+            $pendingLike = (int) (($data['pending_count'] ?? 0) + ($data['approved_count'] ?? 0) + ($data['accepted_count'] ?? 0) + ($data['confirmed_count'] ?? 0));
 
             return [
                 'id'                      => $provider->id,
+                'provider_type'           => $type,
                 'full_name'               => $provider->full_name,
                 'phone_number'            => $provider->account?->phone_number,
                 'email'                   => $provider->account?->email,
@@ -84,32 +80,36 @@ class AdminReportController extends Controller
                 'is_suspended'            => (bool) $provider->account?->is_suspended,
                 'is_deleted'              => method_exists($provider, 'trashed') && $provider->trashed(),
                 'subscription_expires_at' => $provider->account?->subscription_expires_at?->toDateTimeString(),
-                'total_reservations'      => $data['total_reservations'] ?? 0,
-                'completed_reservations'  => $data['completed_count'] ?? ($data['finished_count'] ?? 0),
-                'cancelled_reservations'  => $data['cancelled_count'] ?? 0,
-                'total_revenue'           => $data['total_revenue'] ?? 0,
+                'total_reservations'      => (int) ($data['total_reservations'] ?? 0),
+                'completed_reservations'  => $completed,
+                'cancelled_reservations'  => (int) ($data['cancelled_count'] ?? 0),
+                'rejected_reservations'   => (int) ($data['rejected_count'] ?? 0),
+                'in_progress_reservations'=> $pendingLike,
+                'admin_reservations'      => (int) ($data['admin_reservations_count'] ?? 0),
+                'total_revenue'           => round((float) ($data['total_revenue'] ?? 0), 2),
                 'dues'                    => null, // see GET api/admin/dues
             ];
         };
 
         if ($request->input('format') === 'csv') {
-            return $this->csv($query->get()->map($toRow), $type);
+            return $this->csvResponse($query, $makeRow, $type, $from, $to);
         }
 
+        $totals = $this->aggregateTotals($type, clone $query, $from, $to);
+
         $page = $query->paginate($request->input('per_page', 50));
-        $rows = $page->getCollection()->map($toRow);
+        $providers = $page->getCollection();
+        $statsMap = $this->stats->statsMapForProviders($type, $providers->pluck('id'), $from, $to);
+        $rows = $providers->map(fn ($provider) => $makeRow($provider, $statsMap[$provider->id] ?? []));
 
         return response()->json([
             'type'  => $type,
             'range' => $range,
             'from'  => $from?->toDateTimeString(),
             'to'    => $to?->toDateTimeString(),
-            'totals' => [
-                'accounts'               => $page->total(),
-                'total_reservations'     => $rows->sum('total_reservations'),
-                'completed_reservations' => $rows->sum('completed_reservations'),
-                'total_revenue'          => round((float) $rows->sum('total_revenue'), 2),
-                'note'                   => 'المجاميع تخص الصفحة الحالية. استخدم format=csv لتقرير كامل.',
+            'totals' => $totals + [
+                'accounts' => $page->total(),
+                'note'     => 'المجاميع تخص كل النتائج المطابقة للفلاتر (وليس الصفحة الحالية فقط). المستحقات تُحسب من GET api/admin/dues.',
             ],
             'dues_rule_defined' => false,
             'data' => $rows,
@@ -122,30 +122,78 @@ class AdminReportController extends Controller
         ]);
     }
 
-    private function csv($rows, string $type): StreamedResponse
+    /**
+     * Whole-result aggregates (not just the current page). Uses aggregate
+     * SQL (GROUP BY provider_id) so it stays a small fixed number of queries.
+     */
+    private function aggregateTotals(string $type, $providerQuery, $from, $to): array
+    {
+        $idSubquery = (clone $providerQuery)->select((new (match ($type) {
+            'doctor' => Doctor::class,
+            'nurse' => Nurse::class,
+            'hospital' => Hospital::class,
+        }))->getTable() . '.id');
+
+        $stats = $this->stats->aggregateForProviders($type, $idSubquery, $from, $to);
+
+        return [
+            'total_reservations'     => (int) ($stats['total_reservations'] ?? 0),
+            'completed_reservations' => (int) ($stats['completed_count'] ?? 0),
+            'cancelled_reservations' => (int) ($stats['cancelled_count'] ?? 0),
+            'total_revenue'          => round((float) ($stats['total_revenue'] ?? 0), 2),
+        ];
+    }
+
+    private function csvResponse($query, callable $makeRow, string $type, $from, $to): StreamedResponse
     {
         $headers = [
-            'id' => 'الرقم', 'full_name' => 'الاسم', 'phone_number' => 'الهاتف', 'email' => 'البريد',
-            'province' => 'المحافظة', 'specialization' => 'الاختصاص', 'account_created_at' => 'تاريخ إنشاء الحساب',
-            'is_suspended' => 'موقوف', 'is_deleted' => 'محذوف', 'subscription_expires_at' => 'انتهاء الاشتراك',
-            'total_reservations' => 'إجمالي الحجوزات', 'completed_reservations' => 'الحجوزات المكتملة',
-            'cancelled_reservations' => 'الحجوزات الملغاة', 'total_revenue' => 'إجمالي الإيرادات', 'dues' => 'المستحقات',
+            'id'                       => 'المعرف',
+            'provider_type'            => 'نوع مقدم الخدمة',
+            'full_name'                => 'الاسم',
+            'phone_number'             => 'الهاتف',
+            'email'                    => 'البريد',
+            'province'                 => 'المحافظة',
+            'specialization'           => 'الاختصاص',
+            'account_created_at'       => 'تاريخ إنشاء الحساب',
+            'is_suspended'             => 'موقوف',
+            'is_deleted'               => 'محذوف',
+            'subscription_expires_at'  => 'انتهاء الاشتراك',
+            'total_reservations'       => 'إجمالي الحجوزات',
+            'completed_reservations'   => 'الحجوزات المكتملة',
+            'cancelled_reservations'   => 'الحجوزات الملغاة',
+            'rejected_reservations'    => 'الحجوزات المرفوضة',
+            'in_progress_reservations' => 'الحجوزات الجارية/المعلقة',
+            'admin_reservations'       => 'حجوزات الأدمن',
+            'total_revenue'            => 'إجمالي الإيرادات',
+            'dues'                     => 'المستحقات',
         ];
 
         $filename = "report_{$type}_" . now()->format('Y_m_d_His') . '.csv';
 
-        return response()->streamDownload(function () use ($rows, $headers) {
+        return response()->streamDownload(function () use ($query, $makeRow, $headers, $type, $from, $to) {
             $out = fopen('php://output', 'w');
             fwrite($out, "\xEF\xBB\xBF"); // UTF-8 BOM so Excel shows Arabic correctly
             fputcsv($out, array_values($headers));
-            foreach ($rows as $row) {
-                $line = [];
-                foreach (array_keys($headers) as $key) {
-                    $value = $row[$key] ?? '';
-                    $line[] = is_bool($value) ? ($value ? 'نعم' : 'لا') : $value;
+
+            // Chunk to avoid loading the whole provider set into memory.
+            // Stats are fetched once per chunk (aggregate GROUP BY), not per provider.
+            $query->chunk(200, function ($providers) use ($out, $makeRow, $headers, $type, $from, $to) {
+                $statsMap = $this->stats->statsMapForProviders($type, $providers->pluck('id'), $from, $to);
+
+                foreach ($providers as $provider) {
+                    $row = $makeRow($provider, $statsMap[$provider->id] ?? []);
+                    $line = [];
+                    foreach (array_keys($headers) as $key) {
+                        $value = $row[$key] ?? '';
+                        $line[] = is_bool($value) ? ($value ? 'نعم' : 'لا') : $value;
+                    }
+                    fputcsv($out, $line);
                 }
-                fputcsv($out, $line);
-            }
+                if (function_exists('flush')) {
+                    flush();
+                }
+            });
+
             fclose($out);
         }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
     }

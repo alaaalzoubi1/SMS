@@ -4,6 +4,7 @@ use App\Http\Controllers\Admin\AdminAccountController;
 use App\Http\Controllers\Admin\AdminApproveController;
 use App\Http\Controllers\Admin\AdminNotificationController;
 use App\Http\Controllers\Admin\AdminReportController;
+use App\Http\Controllers\Admin\AdminOperationsReportController;
 use App\Http\Controllers\ProviderStatisticsController;
 use App\Http\Controllers\Admin\AdminReservationController;
 use App\Http\Controllers\Admin\BroadcastNotificationController;
@@ -44,9 +45,13 @@ Route::prefix('notifications')->group(function () {
     Route::patch('/read-all', [AdminNotificationController::class, 'markAllRead']);
     Route::patch('/{id}/read', [AdminNotificationController::class, 'markRead'])->whereNumber('id');
 });
+Route::prefix('reports')->group(function (){
+    // Detailed per-account report (filter by province etc.), json or csv
+    Route::get('reports/providers', [AdminReportController::class, 'providers']);
+    // Per-operation (reservation-level) report for daily operations follow-up.
+    Route::get('reports/operations', [AdminOperationsReportController::class, 'index']);
+});
 
-// Detailed per-account report (filter by province etc.), json or csv
-Route::get('reports/providers', [AdminReportController::class, 'providers']);
 
 // Platform dues (مستحقات الإدارة) grouped by provider — see ADMIN_DUES_FRONTEND.md
 Route::get('dues', [\App\Http\Controllers\Admin\AdminDuesController::class, 'index']);
