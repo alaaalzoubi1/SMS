@@ -47,9 +47,9 @@ Route::prefix('notifications')->group(function () {
 });
 Route::prefix('reports')->group(function (){
     // Detailed per-account report (filter by province etc.), json or csv
-    Route::get('reports/providers', [AdminReportController::class, 'providers']);
+    Route::get('/providers', [AdminReportController::class, 'providers']);
     // Per-operation (reservation-level) report for daily operations follow-up.
-    Route::get('reports/operations', [AdminOperationsReportController::class, 'index']);
+    Route::get('/operations', [AdminOperationsReportController::class, 'index']);
 });
 
 
